@@ -15,7 +15,7 @@ One HTTP service:
 | Ordering | `app/session.py` | Per-session reorder buffer. An event waits until every earlier seq is processed; a missing seq is given up after `gap_timeout_ms`, and its late copy gets `409 STALE_SEQ`. Duplicates get the stored response; a changed payload gets `409 PAYLOAD_MISMATCH`. |
 | Bank pipeline | `app/pipeline.py` | Money in → frozen → funds → rule engine → hourly hold capacity → freeze → apply. Holds reserve money; analyst verdicts release or capture it; INTERNAL transfers credit the receiving account. |
 | Facts & features | `app/features.py` | Every built-in fact and feature of the keyword table, over the night's history (inclusive windows, key matching, missing values). |
-| Rule compiler | `app/rules/compiler.py`, `app/rules/prompt.py` | Turns each spoken English rule into a condition tree with an LLM: Groq `openai/gpt-oss-120b`, DeepSeek, or Claude `claude-sonnet-5-5`, whichever keys are set, falling back from one to the next. The outcome words are parsed deterministically, and the tree is validated against the keyword table with one retry. Results are cached by text. A slow ruleset never makes later events wait more than 6 s: rules still compiling then join as soon as they finish. |
+| Rule compiler | `app/rules/compiler.py`, `app/rules/prompt.py` | Turns each spoken English rule into a condition tree with an LLM: Groq or OpenRouter `openai/gpt-oss-120b`, DeepSeek, or Claude `claude-sonnet-5-5`, whichever keys are set, falling back from one to the next. The outcome words are parsed deterministically, and the tree is validated against the keyword table with one retry. Results are cached by text. A slow ruleset never makes later events wait more than 6 s: rules still compiling then join as soon as they finish. |
 | Evaluator | `app/rules/evaluator.py` | Strict operators: missing/null/wrong type → false (except `is_missing`), priority then id order, stop rules. |
 
 Concurrency: one process, one asyncio loop. Each night is processed strictly in seq order, so balances stay exact under a rush of simultaneous requests. State is in memory, so run a single always-on instance.
@@ -24,7 +24,7 @@ Concurrency: one process, one asyncio loop. Each night is processed strictly in 
 
 ```bash
 pip install -r requirements.txt
-export GROQ_API_KEY=...             # and/or ANTHROPIC_API_KEY / DEEPSEEK_API_KEY
+export OPENROUTER_API_KEY=...       # or GROQ_API_KEY / ANTHROPIC_API_KEY / DEEPSEEK_API_KEY
 uvicorn app.main:app --port 8000 --workers 1
 python tests/replay.py ../Night_Watch_Night_0.json --fresh    # 7/7 deliveries match
 python -m pytest -q tests                                       # engine tests (no API calls)
@@ -38,6 +38,7 @@ Set at least one LLM key variable in the service, then generate a public domain.
 | Variable | Meaning |
 |---|---|
 | `GROQ_API_KEY` | Groq, model `openai/gpt-oss-120b` (first choice when set) |
+| `OPENROUTER_API_KEY` | OpenRouter, model `openai/gpt-oss-120b` |
 | `ANTHROPIC_API_KEY` | Claude `claude-sonnet-5-5` (fallback, or the only provider) |
 | `DEEPSEEK_API_KEY` | DeepSeek `deepseek-chat` |
-| `NIGHTWATCH_PROVIDER` | Optional: force which provider is tried first (`groq`, `anthropic`, `deepseek`) |
+| `NIGHTWATCH_PROVIDER` | Optional: force which provider is tried first (`groq`, `openrouter`, `anthropic`, `deepseek`) |
