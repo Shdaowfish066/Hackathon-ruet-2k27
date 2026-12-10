@@ -23,12 +23,19 @@ Concurrency: one process, one asyncio loop. Each night is processed strictly in 
 ## Run locally
 
 ```bash
-pip install -r requirements.txt
-export CEREBRAS_API_KEY=...         # or OPENROUTER_ / GROQ_ / ANTHROPIC_ / DEEPSEEK_API_KEY
+python -m venv .venv
+source .venv/Scripts/activate          # Windows Git Bash;  PowerShell: .venv\Scripts\Activate.ps1;  Linux/macOS: source .venv/bin/activate
+pip install -r requirements-dev.txt    # runtime + pytest
+
+cp .env.example .env                   # then put at least one API key in .env (never committed)
 uvicorn app.main:app --port 8000 --workers 1
-python tests/replay.py ../Night_Watch_Night_0.json --fresh    # 7/7 deliveries match
-python -m pytest -q tests                                       # engine tests (no API calls)
+
+python tests/replay.py ../Night_Watch_Night_0.json --fresh   # 7/7 deliveries match
+python -m pytest -q tests                                      # engine tests (no API calls)
 ```
+
+Keys are read from the environment; `app/__init__.py` loads `.env` first if it exists. Real
+environment variables (Railway Variables) take precedence over `.env`.
 
 ## Deploy (Railway)
 

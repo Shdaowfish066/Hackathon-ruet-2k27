@@ -283,6 +283,7 @@ class Compiler:
         self.inflight: dict[str, asyncio.Future] = {}
         self.sem = asyncio.Semaphore(int(os.environ.get("NIGHTWATCH_LLM_CONCURRENCY", "12")))
         self._load_cache()
+        log.info("LLM providers in order: %s (batching %s)", ", ".join(PROVIDERS), "on" if BATCH else "off")
 
     @property
     def client(self):

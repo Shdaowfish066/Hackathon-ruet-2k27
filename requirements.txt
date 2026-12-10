@@ -1,4 +1,6 @@
+# Runtime dependencies (what the server needs). Install: pip install -r requirements.txt
 fastapi==0.166.0
 uvicorn[standard]==0.56.0
 anthropic==2.19.0
 httpx==0.29.0
+python-dotenv==1.2.4

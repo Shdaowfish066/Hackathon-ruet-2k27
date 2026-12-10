@@ -1,5 +1,17 @@
+# Python
 __pycache__/
-*.pyc
+*.py[cod]
 .pytest_cache/
-*.tmp
+
+# Virtual environment
+.venv/
+venv/
+
+# Secrets: never commit real keys (.env.example is the template)
 .env
+.env.*
+!.env.example
+
+# Local leftovers
+*.tmp
+*.log

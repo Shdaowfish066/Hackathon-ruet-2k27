@@ -74,6 +74,7 @@ class FakeLLMCompiler(cmod.Compiler):
 
 def test_late_rule_joins_and_flaky_call_retries(monkeypatch):
     monkeypatch.setattr(cmod, "CACHE_FILE", os.path.join(tempfile.mkdtemp(), "c.json"))
+    monkeypatch.setattr(cmod, "BATCH", False)             # one call per text in this test
     monkeypatch.setattr(cmod, "TOTAL_CAP_S", 10)          # hard cap far away ...
     monkeypatch.setattr(pipeline, "REPLY_BUDGET_S", 0.2)
     monkeypatch.setattr(pipeline, "WAIT_BUDGET_S", 0.3)    # ... a waiting event releases the session
