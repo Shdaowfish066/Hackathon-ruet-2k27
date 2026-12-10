@@ -25,10 +25,10 @@ log = logging.getLogger("nightwatch.compiler")
 MODEL = os.environ.get("NIGHTWATCH_MODEL", "claude-sonnet-5-5")
 # OpenAI-compatible providers: (key env var, base URL, default model, extra request fields).
 OPENAI_COMPAT = {
-    "groq": ("GROQ_API_KEY", "https://api.groq.com/openai/v1", "openai/gpt-oss-120b",
-             {"reasoning_effort": os.environ.get("NIGHTWATCH_REASONING", "medium")}),
     "cerebras": ("CEREBRAS_API_KEY", "https://api.cerebras.ai/v1", "gpt-oss-120b",
                  {"reasoning_effort": os.environ.get("NIGHTWATCH_REASONING", "medium")}),
+    "groq": ("GROQ_API_KEY", "https://api.groq.com/openai/v1", "openai/gpt-oss-120b",
+             {"reasoning_effort": os.environ.get("NIGHTWATCH_REASONING", "medium")}),
     "openrouter": ("OPENROUTER_API_KEY", "https://openrouter.ai/api/v1", "openai/gpt-oss-120b",
                    {"reasoning": {"effort": os.environ.get("NIGHTWATCH_REASONING", "medium")},
                     "provider": {"require_parameters": True}}),
@@ -49,6 +49,10 @@ def _provider_chain() -> list:
 
 PROVIDERS = _provider_chain()
 PROVIDER = PROVIDERS[0]
+# Batch several texts into one call: default on when the first provider is a rate-limited
+# OpenAI-compatible one (Cerebras, Groq, OpenRouter, DeepSeek); off for Claude.
+BATCH = os.environ.get("NIGHTWATCH_BATCH", "1" if PROVIDER in OPENAI_COMPAT else "0") == "1"
+BATCH_SIZE = int(os.environ.get("NIGHTWATCH_BATCH_SIZE", "10"))
 MAX_RATE_WAIT_S = float(os.environ.get("NIGHTWATCH_MAX_RATE_WAIT", "20"))
 
 
@@ -307,14 +311,14 @@ class Compiler:
         except Exception:
             log.exception("could not write rule cache")
 
-    async def _call(self, user_content: str) -> str:
+    async def _call(self, user_content: str, max_tokens: int = 8000) -> str:
         last = None
         for n, provider in enumerate(PROVIDERS):
             for _ in range(3):
                 try:
                     if provider in OPENAI_COMPAT:
-                        return await self._call_openai_compat(provider, user_content)
-                    return await self._call_claude(user_content)
+                        return await self._call_openai_compat(provider, user_content, max_tokens)
+                    return await self._call_claude(user_content, max_tokens)
                 except RateLimited as e:
                     last = e
                     if n + 1 < len(PROVIDERS) or e.wait > MAX_RATE_WAIT_S:
@@ -327,7 +331,7 @@ class Compiler:
                     break
         raise last if last else CompileError("no LLM provider")
 
-    async def _call_openai_compat(self, provider: str, user_content: str) -> str:
+    async def _call_openai_compat(self, provider: str, user_content: str, max_tokens: int = 8000) -> str:
         """Groq / DeepSeek chat completions (OpenAI-compatible), JSON mode, temperature 0."""
         import httpx
         key_env, base, default_model, extra = OPENAI_COMPAT[provider]
@@ -337,7 +341,7 @@ class Compiler:
             http = self._http[provider] = httpx.AsyncClient(base_url=base, timeout=CALL_TIMEOUT_S)
         model = os.environ.get("NIGHTWATCH_OPENAI_MODEL", default_model) if provider == PROVIDER else default_model
         body = {"model": model, "temperature": 0,
-                "max_tokens": 8000, "response_format": {"type": "json_object"},
+                "max_tokens": max_tokens, "response_format": {"type": "json_object"},
                 "messages": [{"role": "system", "content": SYSTEM_PROMPT},
                              {"role": "user", "content": user_content}], **extra}
         async with self.sem:
@@ -349,11 +353,11 @@ class Compiler:
             raise RuntimeError(f"{provider} HTTP {r.status_code}: {r.text[:300]}")
         return r.json()["choices"][0]["message"].get("content") or ""
 
-    async def _call_claude(self, user_content: str) -> str:
+    async def _call_claude(self, user_content: str, max_tokens: int = 8000) -> str:
         async with self.sem:
             resp = await self.client.with_options(timeout=CALL_TIMEOUT_S).beta.messages.create(
                 model=MODEL,
-                max_tokens=4000,
+                max_tokens=max_tokens,
                 betas=["server-side-fallback-2026-07-01"],
                 fallbacks="default",
                 thinking={"type": "between_tools"},
@@ -365,7 +369,9 @@ class Compiler:
             raise CompileError("model refused")
         return "".join(b.text for b in resp.content if b.type == "text")
 
-    async def _compile_text(self, text: str) -> dict:
+    async def _compile_text(self, text: str, first=None) -> dict:
+        """Compile one text: two attempts, the second told what was wrong with the first.
+        `first` is a candidate from a batched call; it stands in for the first attempt."""
         outcome = parse_outcome(text)
         prompt = f"Text: {text}\nJSON:"
         last_errors, raw = [], None
@@ -375,7 +381,10 @@ class Compiler:
                 f"{'; '.join(last_errors)}. Fix it and output only the corrected JSON.")
             t0 = time.monotonic()
             try:
-                raw = await self._call(content)
+                if attempt == 0 and first is not None:
+                    raw = json.dumps(first, ensure_ascii=False)
+                else:
+                    raw = await self._call(content)
             except CompileError:
                 raise
             except Exception as e:  # noqa: BLE001  (timeout, network, 5xx): retry plainly
@@ -410,20 +419,59 @@ class Compiler:
                 return {"when": rule["when"], "then": rule["then"], "stop": rule["stop"]}
         raise CompileError("; ".join(last_errors))
 
+    async def _compile_batch(self, texts: list) -> dict:
+        """One LLM call for several texts (saves requests and tokens on rate-limited providers).
+        Returns text -> candidate rule; candidates are checked one by one by _compile_text."""
+        body = "\n\n".join(f"Text {i + 1}: {t}" for i, t in enumerate(texts))
+        content = (f"Compile each of the following {len(texts)} texts independently, exactly as you "
+                   f"would compile a single text. Output one JSON object "
+                   f'{{"rules": [rule for text 1, rule for text 2, ...]}} with exactly {len(texts)} '
+                   f"rule objects in the same order, nothing else.\n\n{body}\n\nJSON:")
+        t0 = time.monotonic()
+        raw = await self._call(content, max_tokens=min(32000, 4000 + 1500 * len(texts)))
+        log.info("LLM batch of %d took %.2fs", len(texts), time.monotonic() - t0)
+        rules = _extract_json(raw).get("rules")
+        if not isinstance(rules, list) or len(rules) != len(texts):
+            raise CompileError(f"batch answer has {len(rules) if isinstance(rules, list) else 'no'} rules")
+        return dict(zip(texts, rules))
+
+    async def _from_batch(self, batch, text: str) -> dict:
+        try:
+            first = (await batch).get(text)
+        except Exception as e:  # noqa: BLE001  batch failed: compile this text alone
+            log.warning("batch failed (%r); compiling alone", e)
+            first = None
+        return await self._compile_text(text, first if isinstance(first, dict) else None)
+
+    def prefetch(self, texts: list):
+        """Start compiling uncached texts, batched when the provider is rate-limited."""
+        todo = list(dict.fromkeys(t for t in texts if t not in self.cache and t not in self.inflight))
+        if len(todo) < 2 or not BATCH:
+            return
+        for i in range(0, len(todo), BATCH_SIZE):
+            chunk = todo[i:i + BATCH_SIZE]
+            if len(chunk) < 2:
+                continue
+            batch = asyncio.ensure_future(self._compile_batch(chunk))
+            for t in chunk:
+                self._start(t, self._from_batch(batch, t))
+
+    def _start(self, text: str, coro):
+        fut = asyncio.ensure_future(coro)
+        self.inflight[text] = fut
+
+        def done(f):
+            self.inflight.pop(text, None)
+            if not f.cancelled() and f.exception() is None:
+                self.cache[text] = f.result()
+                self._save_cache()
+        fut.add_done_callback(done)
+        return fut
+
     async def compile_text(self, text: str) -> dict:
         if text in self.cache:
             return self.cache[text]
-        fut = self.inflight.get(text)
-        if fut is None:
-            fut = asyncio.ensure_future(self._compile_text(text))
-            self.inflight[text] = fut
-            try:
-                result = await fut
-            finally:
-                self.inflight.pop(text, None)
-            self.cache[text] = result
-            self._save_cache()
-            return result
+        fut = self.inflight.get(text) or self._start(text, self._compile_text(text))
         return await asyncio.shield(fut)
 
     async def compile_ruleset(self, raw: dict, release=None):
@@ -438,6 +486,7 @@ class Compiler:
                 log.error("rule %s failed to compile: %s", r.get("id"), e)
                 return None
 
+        self.prefetch([r["text"] for r in enabled])
         tasks = [asyncio.ensure_future(one(r)) for r in enabled]
         t0, pending = time.monotonic(), set(tasks)
         while pending:  # never cancels: rules still compiling are patched in later

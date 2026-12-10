@@ -99,3 +99,44 @@ def test_late_rule_joins_and_flaky_call_retries(monkeypatch):
             assert b["decision"] == "HOLD" and b["matched_rules"] == ["R-S"]      # joined late
     run(go())
     assert comp.calls[FLAKY] == 2
+
+
+# ---- batching: one call for a whole ruleset, single retry only for a bad answer --------------
+
+class BatchFakeCompiler(cmod.Compiler):
+    def __init__(self):
+        super().__init__()
+        self.cache = {}
+        self.contents = []
+
+    async def _call(self, user_content, max_tokens=8000):
+        import re
+        self.contents.append(user_content)
+        texts = re.findall(r"^Text \d+: (.*)$", user_content, re.M)
+        if texts:  # batched call: answer FLAKY with a keyword that does not exist
+            rules = [json.loads(_answer(t)) for t in texts]
+            for t, r in zip(texts, rules):
+                if t == FLAKY:
+                    r["when"]["fact"] = "f.no_such_keyword"
+            return json.dumps({"rules": rules})
+        text = user_content.split("Text: ", 1)[1].split("\nJSON:", 1)[0]
+        return _answer(text)
+
+
+def test_batch_one_call_then_single_retry(monkeypatch):
+    monkeypatch.setattr(cmod, "CACHE_FILE", os.path.join(tempfile.mkdtemp(), "c.json"))
+    monkeypatch.setattr(cmod, "BATCH", True)
+    comp = BatchFakeCompiler()
+    raw = {"version": "v", "default": {"decision": "APPROVE", "reason": "NONE"},
+           "rules": [{"id": f"R-{i}", "priority": i, "enabled": True, "text": t}
+                     for i, t in enumerate([FAST, SLOW, FLAKY, FAST])]}
+
+    async def go():
+        return await comp.compile_ruleset(raw)
+    compiled, ok = run(go())
+    assert ok and all(r["when"] is not None for r in compiled["rules"])
+    assert compiled["rules"][2]["when"]["fact"] == "event.rail"          # fixed by its own retry
+    batched = [c for c in comp.contents if "Text 1:" in c]
+    single = [c for c in comp.contents if "Text 1:" not in c]
+    assert len(batched) == 1 and batched[0].count("Text ") == 3          # duplicates sent once
+    assert len(single) == 1 and "f.no_such_keyword" in single[0]         # only FLAKY retried
