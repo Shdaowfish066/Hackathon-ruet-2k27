@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from dataclasses import dataclass
 
 from . import features
@@ -17,7 +18,8 @@ ACK = {"decision": "ACK", "reason_codes": ["NONE"], "matched_rules": [], "action
 
 # How long a SESSION_START / RULES_UPDATE request may wait for compilation before we reply
 # ACK and let compilation finish in the background (later events of the night wait for it).
-REPLY_BUDGET_S = 6.5
+REPLY_BUDGET_S = 6.0   # reply ACK by then even if compiling goes on
+WAIT_BUDGET_S = 6.0    # a later event of the session never waits longer than this for a compile
 
 
 @dataclass
@@ -53,6 +55,7 @@ class Bank:
         self.holds: dict[int, Hold] = {}
         self.capacity: dict[str, int] = {}        # "YYYY-MM-DDTHH" -> holds used
         self.confirmed_fraud: set[str] = set()
+        self.oldest_waiting = lambda: None        # set by Session: monotonic arrival of the oldest waiter
 
     # ---- rules ---------------------------------------------------------------------------
 
@@ -64,8 +67,23 @@ class Bank:
                 facts_read(r["when"], reported)
         self.reported = [k for k in reported if features.is_reported(k)]
 
+    async def _patch_late(self, ruleset: dict, late: list):
+        """Rules that missed the compile cap join the ruleset as soon as they compile."""
+        for rule, task in late:
+            c = await task
+            if c is None:
+                continue
+            rule.update(when=c["when"], then=c["then"], stop=c["stop"])
+            if self.ruleset is ruleset:
+                self._set_ruleset(ruleset)
+                log.warning("late rule %s is now active", rule["id"])
+
     async def _load_rules(self, slot, raw_ruleset: dict, first: bool):
-        task = asyncio.ensure_future(self.compiler.compile_ruleset(raw_ruleset))
+        def release():
+            t = self.oldest_waiting()
+            return t is not None and time.monotonic() - t >= WAIT_BUDGET_S
+
+        task = asyncio.ensure_future(self.compiler.compile_ruleset(raw_ruleset, release=release))
         replied = False
         try:
             compiled, ok = await asyncio.wait_for(asyncio.shield(task), REPLY_BUDGET_S)
@@ -74,9 +92,12 @@ class Bank:
             slot.reply(200, ACK)
             replied = True
             compiled, ok = await task
+        late = compiled.pop("_late", None) or []
         if ok:
             self._set_ruleset(compiled)
             slot.reply(200, ACK)
+            if late:
+                asyncio.ensure_future(self._patch_late(compiled, late))
             return
         # Compilation failed (Rule Language §1.8)
         if first:

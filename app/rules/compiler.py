@@ -21,12 +21,48 @@ from .prompt import SYSTEM_PROMPT
 log = logging.getLogger("nightwatch.compiler")
 
 MODEL = os.environ.get("NIGHTWATCH_MODEL", "claude-sonnet-5-5")
-# Provider: "deepseek" when DEEPSEEK_API_KEY is set (or NIGHTWATCH_PROVIDER says so), else Claude.
-PROVIDER = os.environ.get("NIGHTWATCH_PROVIDER") or ("deepseek" if os.environ.get("DEEPSEEK_API_KEY") else "anthropic")
-DEEPSEEK_MODEL = os.environ.get("DEEPSEEK_MODEL", "deepseek-chat")
-DEEPSEEK_BASE = os.environ.get("DEEPSEEK_BASE_URL", "https://api.deepseek.com")
-CALL_TIMEOUT_S = float(os.environ.get("NIGHTWATCH_CALL_TIMEOUT", "20"))
-TOTAL_CAP_S = float(os.environ.get("NIGHTWATCH_COMPILE_CAP", "40"))
+# OpenAI-compatible providers: (key env var, base URL, default model, extra request fields).
+OPENAI_COMPAT = {
+    "groq": ("GROQ_API_KEY", "https://api.groq.com/openai/v1", "openai/gpt-oss-120b",
+             {"reasoning_effort": os.environ.get("NIGHTWATCH_REASONING", "medium")}),
+    "deepseek": ("DEEPSEEK_API_KEY", "https://api.deepseek.com", "deepseek-chat", {}),
+}
+
+
+def _provider_chain() -> list:
+    """Providers to try, in order: NIGHTWATCH_PROVIDER first, then every provider with a key set.
+    A call that fails (rate limit, timeout, outage) moves on to the next one."""
+    keyed = [n for n, (k, *_r) in OPENAI_COMPAT.items() if os.environ.get(k)]
+    if os.environ.get("ANTHROPIC_API_KEY"):
+        keyed.append("anthropic")
+    first = os.environ.get("NIGHTWATCH_PROVIDER")
+    chain = ([first] if first else []) + [n for n in keyed if n != first]
+    return chain or ["anthropic"]
+
+
+PROVIDERS = _provider_chain()
+PROVIDER = PROVIDERS[0]
+MAX_RATE_WAIT_S = float(os.environ.get("NIGHTWATCH_MAX_RATE_WAIT", "20"))
+
+
+class RateLimited(Exception):
+    def __init__(self, provider: str, wait: float, msg: str):
+        super().__init__(f"{provider} rate limited (retry in {wait:.1f}s): {msg}")
+        self.wait = wait
+
+
+def _retry_after(r) -> float:
+    h = r.headers.get("retry-after")
+    try:
+        return float(h)
+    except (TypeError, ValueError):
+        m = re.search(r"try again in (?:(\d+)m)?([\d.]+)s", r.text)
+        return (int(m.group(1) or 0) * 60 + float(m.group(2))) if m else 5.0
+CALL_TIMEOUT_S = float(os.environ.get("NIGHTWATCH_CALL_TIMEOUT", "9"))
+# Longest a ruleset blocks its session. It is released earlier as soon as a later event of
+# the session has waited too long (see Bank._load_rules). Rules still compiling then are
+# patched in when they finish, so later events are never starved past the 8 s limit.
+TOTAL_CAP_S = float(os.environ.get("NIGHTWATCH_COMPILE_CAP", "25"))
 CACHE_FILE = os.environ.get("NIGHTWATCH_CACHE", os.path.join(os.path.dirname(__file__), "..", "..", "rule_cache.json"))
 
 OPS = {"eq", "neq", "gt", "gte", "lt", "lte", "in", "not_in", "contains_any", "is_missing"}
@@ -74,7 +110,12 @@ def parse_outcome(text: str) -> dict:
             reasons.add(code)
     if len(reasons) == 1:
         out["reason"] = reasons.pop()
-    out["freeze"] = bool(re.search(r"\bfr(eez|oz)", t))
+    # §1.7: freeze is said only as "and freeze the account"; otherwise nothing is said.
+    # "frozen" alone may be part of a condition, so it decides nothing here.
+    if re.search(r"\bfreez(e|es|ing)\b", t):
+        out["freeze"] = True
+    elif not re.search(r"\bfroz", t):
+        out["freeze"] = False
     stop = bool(re.search(r"(don't|do not|doesn't|never|no) (check|checking|look at|evaluate)[\w ]{0,20}further rules|no further rules", t))
     cont = bool(re.search(r"keep(s|ing)? checking the rest|checking the rest", t))
     if stop != cont:
@@ -84,7 +125,7 @@ def parse_outcome(text: str) -> dict:
 
 # ---- validation ----------------------------------------------------------------------------
 
-def _validate_cond(c, depth: int, errors: list, facts: list, values: list):
+def _validate_cond(c, depth: int, errors: list, facts: list, values: list, soft=None):
     if depth > 8:
         errors.append("nesting too deep")
         return
@@ -98,10 +139,10 @@ def _validate_cond(c, depth: int, errors: list, facts: list, values: list):
             errors.append(f"'{k}' must be an array")
             return
         for ch in c[k]:
-            _validate_cond(ch, depth + 1, errors, facts, values)
+            _validate_cond(ch, depth + 1, errors, facts, values, soft)
         return
     if keys == {"not"}:
-        _validate_cond(c["not"], depth + 1, errors, facts, values)
+        _validate_cond(c["not"], depth + 1, errors, facts, values, soft)
         return
     if not keys <= {"fact", "op", "value"} or "fact" not in keys or "op" not in keys:
         errors.append(f"bad condition keys {sorted(keys)}")
@@ -115,8 +156,10 @@ def _validate_cond(c, depth: int, errors: list, facts: list, values: list):
     if f.startswith("UNDEFINED."):
         pass
     elif f.startswith("event."):
-        if f not in EVENT_FIELDS:
-            errors.append(f"unknown event field {f!r} (use UNDEFINED.<name> if the table has no such field)")
+        # Any dotted path of the event is legal (Rule Language §2.1); an unlisted one is
+        # only suspicious, so it is a soft doubt, never a reason to drop the rule.
+        if f not in EVENT_FIELDS and soft is not None:
+            soft.append(f"unknown event field {f!r} (use UNDEFINED.<name> if the table has no such field)")
     elif not is_defined(f):
         errors.append(f"unknown keyword {f!r}; use an exact keyword from the table, or UNDEFINED.<name> if the table does not define it")
     if op in ("gt", "gte", "lt", "lte") and type(v) is not int:
@@ -159,7 +202,7 @@ def validate_rule(text: str, rule: dict) -> list:
 def soft_check(text: str, rule: dict) -> list:
     """Heuristic checks: numbers and quoted strings of the text appear in the rule."""
     errors, facts, values = [], [], []
-    _validate_cond(rule["when"], 0, [], facts, values)
+    _validate_cond(rule["when"], 0, [], facts, values, errors)
 
     # Every quoted string of the text must appear as a string value.
     str_vals = {v for v in values if isinstance(v, str)}
@@ -192,7 +235,7 @@ def _extract_json(s: str):
 class Compiler:
     def __init__(self):
         self._client = None
-        self._http = None
+        self._http: dict = {}
         self.cache: dict[str, dict] = {}
         self.inflight: dict[str, asyncio.Future] = {}
         self.sem = asyncio.Semaphore(int(os.environ.get("NIGHTWATCH_LLM_CONCURRENCY", "12")))
@@ -226,25 +269,46 @@ class Compiler:
             log.exception("could not write rule cache")
 
     async def _call(self, user_content: str) -> str:
-        if PROVIDER == "deepseek":
-            return await self._call_deepseek(user_content)
-        return await self._call_claude(user_content)
+        last = None
+        for n, provider in enumerate(PROVIDERS):
+            for _ in range(3):
+                try:
+                    if provider in OPENAI_COMPAT:
+                        return await self._call_openai_compat(provider, user_content)
+                    return await self._call_claude(user_content)
+                except RateLimited as e:
+                    last = e
+                    if n + 1 < len(PROVIDERS) or e.wait > MAX_RATE_WAIT_S:
+                        break  # try the next provider instead of waiting
+                    log.warning("%s; waiting", e)
+                    await asyncio.sleep(e.wait + 0.2)
+                except Exception as e:  # noqa: BLE001
+                    last = e
+                    log.warning("provider %s failed: %r", provider, e)
+                    break
+        raise last if last else CompileError("no LLM provider")
 
-    async def _call_deepseek(self, user_content: str) -> str:
-        """DeepSeek chat completions (OpenAI-compatible), JSON mode, temperature 0."""
+    async def _call_openai_compat(self, provider: str, user_content: str) -> str:
+        """Groq / DeepSeek chat completions (OpenAI-compatible), JSON mode, temperature 0."""
         import httpx
-        if self._http is None:
-            self._http = httpx.AsyncClient(base_url=DEEPSEEK_BASE, timeout=CALL_TIMEOUT_S)
-        async with self.sem:
-            r = await self._http.post("/chat/completions", headers={
-                "Authorization": f"Bearer {os.environ['DEEPSEEK_API_KEY']}"}, json={
-                "model": DEEPSEEK_MODEL, "temperature": 0, "max_tokens": 2000,
-                "response_format": {"type": "json_object"},
+        key_env, base, default_model, extra = OPENAI_COMPAT[provider]
+        http = self._http.get(provider)
+        if http is None:
+            base = os.environ.get("NIGHTWATCH_BASE_URL", base) if provider == PROVIDER else base
+            http = self._http[provider] = httpx.AsyncClient(base_url=base, timeout=CALL_TIMEOUT_S)
+        model = os.environ.get("NIGHTWATCH_OPENAI_MODEL", default_model) if provider == PROVIDER else default_model
+        body = {"model": model, "temperature": 0,
+                "max_tokens": 8000, "response_format": {"type": "json_object"},
                 "messages": [{"role": "system", "content": SYSTEM_PROMPT},
-                             {"role": "user", "content": user_content}]})
+                             {"role": "user", "content": user_content}], **extra}
+        async with self.sem:
+            r = await http.post("/chat/completions", json=body,
+                                headers={"Authorization": f"Bearer {os.environ[key_env]}"})
+        if r.status_code == 429:
+            raise RateLimited(provider, _retry_after(r), r.text[:200])
         if r.status_code != 200:
-            raise CompileError(f"DeepSeek HTTP {r.status_code}: {r.text[:200]}")
-        return r.json()["choices"][0]["message"]["content"] or ""
+            raise RuntimeError(f"{provider} HTTP {r.status_code}: {r.text[:300]}")
+        return r.json()["choices"][0]["message"].get("content") or ""
 
     async def _call_claude(self, user_content: str) -> str:
         async with self.sem:
@@ -265,13 +329,20 @@ class Compiler:
     async def _compile_text(self, text: str) -> dict:
         outcome = parse_outcome(text)
         prompt = f"Text: {text}\nJSON:"
-        last_errors = []
+        last_errors, raw = [], None
         for attempt in range(2):
-            content = prompt if attempt == 0 else (
+            content = prompt if attempt == 0 or raw is None else (
                 f"{prompt}\n\nYour previous answer was:\n{raw}\nIt was rejected: "
                 f"{'; '.join(last_errors)}. Fix it and output only the corrected JSON.")
             t0 = time.monotonic()
-            raw = await self._call(content)
+            try:
+                raw = await self._call(content)
+            except CompileError:
+                raise
+            except Exception as e:  # noqa: BLE001  (timeout, network, 5xx): retry plainly
+                log.warning("LLM call attempt %d failed: %r", attempt + 1, e)
+                last_errors, raw = [f"LLM call failed: {e!r}"], None
+                continue
             log.info("LLM compile attempt %d took %.2fs", attempt + 1, time.monotonic() - t0)
             try:
                 rule = _extract_json(raw)
@@ -316,7 +387,7 @@ class Compiler:
             return result
         return await asyncio.shield(fut)
 
-    async def compile_ruleset(self, raw: dict):
+    async def compile_ruleset(self, raw: dict, release=None):
         """Return (compiled_ruleset, ok). ok=False means a 422 (nothing usable compiled)."""
         rules = raw.get("rules") or []
         enabled = [r for r in rules if r.get("enabled")]
@@ -328,16 +399,24 @@ class Compiler:
                 log.error("rule %s failed to compile: %s", r.get("id"), e)
                 return None
 
-        try:
-            compiled = await asyncio.wait_for(asyncio.gather(*(one(r) for r in enabled)), TOTAL_CAP_S)
-        except asyncio.TimeoutError:
-            log.error("ruleset %s compile exceeded %.0fs", raw.get("version"), TOTAL_CAP_S)
-            compiled = [self.cache.get(r["text"]) for r in enabled]
-        out_rules = []
-        for r, c in zip(enabled, compiled):
-            out_rules.append({"id": r["id"], "priority": r["priority"], "enabled": True,
-                              "when": c["when"] if c else None,
-                              "then": c["then"] if c else None,
-                              "stop": c["stop"] if c else False})
-        ok = not enabled or any(c is not None for c in compiled)
-        return {"version": raw.get("version"), "default": raw["default"], "rules": out_rules}, ok
+        tasks = [asyncio.ensure_future(one(r)) for r in enabled]
+        t0, pending = time.monotonic(), set(tasks)
+        while pending:  # never cancels: rules still compiling are patched in later
+            _, pending = await asyncio.wait(pending, timeout=0.1)
+            if time.monotonic() - t0 >= TOTAL_CAP_S or (release is not None and release()):
+                break
+        out_rules, late = [], []
+        for r, task in zip(enabled, tasks):
+            c = task.result() if task.done() else None
+            rule = {"id": r["id"], "priority": r["priority"], "enabled": True,
+                    "when": c["when"] if c else None,
+                    "then": c["then"] if c else None,
+                    "stop": c["stop"] if c else False}
+            out_rules.append(rule)
+            if not task.done():
+                log.error("rule %s still compiling after %.1fs; it joins when done",
+                          r.get("id"), time.monotonic() - t0)
+                late.append((rule, task))
+        ok = not enabled or bool(late) or any(r["when"] is not None for r in out_rules)
+        return {"version": raw.get("version"), "default": raw["default"], "rules": out_rules,
+                "_late": late}, ok

@@ -13,7 +13,7 @@ from tests.test_engine import (CUST, CUST2, T, client, ev, post, rule, run, star
 class StubCompiler2:
     """Like the engine stub, plus: text 'FAIL' -> compile failure, {'slow': s, ...} -> delay."""
 
-    async def compile_ruleset(self, raw):
+    async def compile_ruleset(self, raw, release=None):
         rules, any_ok, enabled = [], False, 0
         for r in raw["rules"]:
             if not r.get("enabled"):

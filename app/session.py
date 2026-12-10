@@ -25,9 +25,10 @@ def err(code: str, status: int):
 
 
 class Slot:
-    __slots__ = ("seq", "event", "key", "future")
+    __slots__ = ("seq", "event", "key", "future", "arrived")
 
     def __init__(self, seq, event, key, future):
+        self.arrived = time.monotonic()
         self.seq = seq
         self.event = event
         self.key = key
@@ -43,6 +44,7 @@ class Session:
         self.id = session_id
         self.gap = max(0, config.get("gap_timeout_ms", 1500)) / 1000.0
         self.bank = Bank(config, compiler)
+        self.bank.oldest_waiting = self._oldest_waiting
         self.slots: dict[int, Slot] = {}
         self.max_seq = 0
         self.next_seq = 1
@@ -75,6 +77,11 @@ class Session:
         self.max_seq = max(self.max_seq, seq)
         self._kick()
         return await asyncio.shield(slot.future)
+
+    def _oldest_waiting(self):
+        """Arrival time of the oldest slot queued behind the one being processed."""
+        times = [s.arrived for q, s in self.slots.items() if q > self.next_seq and not s.future.done()]
+        return min(times) if times else None
 
     # ---- ordering ------------------------------------------------------------------------
 

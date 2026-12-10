@@ -14,7 +14,7 @@ from app.rules.evaluator import eval_cond, eval_leaf
 
 
 class StubCompiler:
-    async def compile_ruleset(self, raw):
+    async def compile_ruleset(self, raw, release=None):
         import json
         rules = []
         for r in raw["rules"]:
