@@ -21,6 +21,10 @@ from .prompt import SYSTEM_PROMPT
 log = logging.getLogger("nightwatch.compiler")
 
 MODEL = os.environ.get("NIGHTWATCH_MODEL", "claude-sonnet-5-5")
+# Provider: "deepseek" when DEEPSEEK_API_KEY is set (or NIGHTWATCH_PROVIDER says so), else Claude.
+PROVIDER = os.environ.get("NIGHTWATCH_PROVIDER") or ("deepseek" if os.environ.get("DEEPSEEK_API_KEY") else "anthropic")
+DEEPSEEK_MODEL = os.environ.get("DEEPSEEK_MODEL", "deepseek-chat")
+DEEPSEEK_BASE = os.environ.get("DEEPSEEK_BASE_URL", "https://api.deepseek.com")
 CALL_TIMEOUT_S = float(os.environ.get("NIGHTWATCH_CALL_TIMEOUT", "20"))
 TOTAL_CAP_S = float(os.environ.get("NIGHTWATCH_COMPILE_CAP", "40"))
 CACHE_FILE = os.environ.get("NIGHTWATCH_CACHE", os.path.join(os.path.dirname(__file__), "..", "..", "rule_cache.json"))
@@ -188,6 +192,7 @@ def _extract_json(s: str):
 class Compiler:
     def __init__(self):
         self._client = None
+        self._http = None
         self.cache: dict[str, dict] = {}
         self.inflight: dict[str, asyncio.Future] = {}
         self.sem = asyncio.Semaphore(int(os.environ.get("NIGHTWATCH_LLM_CONCURRENCY", "12")))
@@ -221,6 +226,27 @@ class Compiler:
             log.exception("could not write rule cache")
 
     async def _call(self, user_content: str) -> str:
+        if PROVIDER == "deepseek":
+            return await self._call_deepseek(user_content)
+        return await self._call_claude(user_content)
+
+    async def _call_deepseek(self, user_content: str) -> str:
+        """DeepSeek chat completions (OpenAI-compatible), JSON mode, temperature 0."""
+        import httpx
+        if self._http is None:
+            self._http = httpx.AsyncClient(base_url=DEEPSEEK_BASE, timeout=CALL_TIMEOUT_S)
+        async with self.sem:
+            r = await self._http.post("/chat/completions", headers={
+                "Authorization": f"Bearer {os.environ['DEEPSEEK_API_KEY']}"}, json={
+                "model": DEEPSEEK_MODEL, "temperature": 0, "max_tokens": 2000,
+                "response_format": {"type": "json_object"},
+                "messages": [{"role": "system", "content": SYSTEM_PROMPT},
+                             {"role": "user", "content": user_content}]})
+        if r.status_code != 200:
+            raise CompileError(f"DeepSeek HTTP {r.status_code}: {r.text[:200]}")
+        return r.json()["choices"][0]["message"]["content"] or ""
+
+    async def _call_claude(self, user_content: str) -> str:
         async with self.sem:
             resp = await self.client.with_options(timeout=CALL_TIMEOUT_S).beta.messages.create(
                 model=MODEL,
