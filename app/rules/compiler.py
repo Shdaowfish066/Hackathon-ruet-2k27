@@ -15,8 +15,10 @@ import os
 import re
 import time
 
-from ..features import EVENT_FIELDS, is_defined
-from .prompt import SYSTEM_PROMPT
+import difflib
+
+from ..features import BUILTINS, EVENT_FIELDS, FEATURES, is_defined
+from .prompt import KEYWORD_TABLE, SYSTEM_PROMPT
 
 log = logging.getLogger("nightwatch.compiler")
 
@@ -25,6 +27,8 @@ MODEL = os.environ.get("NIGHTWATCH_MODEL", "claude-sonnet-5-5")
 OPENAI_COMPAT = {
     "groq": ("GROQ_API_KEY", "https://api.groq.com/openai/v1", "openai/gpt-oss-120b",
              {"reasoning_effort": os.environ.get("NIGHTWATCH_REASONING", "medium")}),
+    "cerebras": ("CEREBRAS_API_KEY", "https://api.cerebras.ai/v1", "gpt-oss-120b",
+                 {"reasoning_effort": os.environ.get("NIGHTWATCH_REASONING", "medium")}),
     "openrouter": ("OPENROUTER_API_KEY", "https://openrouter.ai/api/v1", "openai/gpt-oss-120b",
                    {"reasoning": {"effort": os.environ.get("NIGHTWATCH_REASONING", "medium")},
                     "provider": {"require_parameters": True}}),
@@ -134,6 +138,26 @@ def parse_outcome(text: str) -> dict:
 
 # ---- validation ----------------------------------------------------------------------------
 
+_KEYWORDS = sorted(set(FEATURES) | set(BUILTINS))
+_MEANING = {}
+for _line in KEYWORD_TABLE.splitlines():
+    _parts = _line.split(None, 1)
+    if _parts and _parts[0] in _KEYWORDS and _parts[0] not in _MEANING:
+        _MEANING[_parts[0]] = _line.strip()
+
+
+def _suggest(bad: str) -> str:
+    """Closest real keywords (by name, and by the same time window) with their meanings."""
+    near = difflib.get_close_matches(bad, _KEYWORDS, n=4, cutoff=0.5)
+    win = re.search(r"_(\d+)m$", bad)
+    if win:
+        near += [k for k in _KEYWORDS if k.endswith(f"_{win.group(1)}m") and k not in near][:4]
+    lines = "; ".join(_MEANING.get(k, k) for k in near)
+    return ("it is not in the table. Re-read the text and pick the exact keyword whose meaning matches"
+            + (f" (closest: {lines})" if lines else "")
+            + ". Use UNDEFINED.<name> only if no row of the table has that meaning.")
+
+
 def _validate_cond(c, depth: int, errors: list, facts: list, values: list, soft=None):
     if depth > 8:
         errors.append("nesting too deep")
@@ -176,7 +200,7 @@ def _validate_cond(c, depth: int, errors: list, facts: list, values: list, soft=
         elif f not in EVENT_FIELDS and soft is not None:
             soft.append(f"unknown event field {f!r} (use UNDEFINED.<name> if the table has no such field)")
     elif not is_defined(f):
-        errors.append(f"unknown keyword {f!r}; use an exact keyword from the table, or UNDEFINED.<name> if the table does not define it")
+        errors.append(f"unknown keyword {f!r}; " + _suggest(f))
     if op in ("gt", "gte", "lt", "lte") and type(v) is not int:
         errors.append(f"{op} needs an integer value")
     if op in ("in", "not_in") and not isinstance(v, list):
