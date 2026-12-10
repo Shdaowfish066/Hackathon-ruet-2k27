@@ -1,9 +1,11 @@
 """Night Watch HTTP service: GET /health, POST /decide."""
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
+import time
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -26,6 +28,37 @@ def get_compiler() -> Compiler:
     if compiler is None:
         compiler = Compiler()
     return compiler
+
+
+# Memory: drop a night 1 h after its SESSION_END, or after 6 h without any request.
+ENDED_TTL_S = 3600
+IDLE_TTL_S = 6 * 3600
+
+
+def cleanup_sessions(now: float | None = None) -> int:
+    now = time.monotonic() if now is None else now
+    dead = [sid for sid, s in sessions.items()
+            if not s.draining and not any(not sl.future.done() for sl in s.slots.values())
+            and ((s.ended and now - s.last_activity > ENDED_TTL_S) or now - s.last_activity > IDLE_TTL_S)]
+    for sid in dead:
+        del sessions[sid]
+    if dead:
+        log.info("cleaned up %d finished sessions (%d left)", len(dead), len(sessions))
+    return len(dead)
+
+
+async def _janitor():
+    while True:
+        await asyncio.sleep(300)
+        try:
+            cleanup_sessions()
+        except Exception:  # noqa: BLE001
+            log.exception("cleanup failed")
+
+
+@app.on_event("startup")
+async def _start_janitor():
+    asyncio.get_running_loop().create_task(_janitor())
 
 
 def _err(code: str) -> JSONResponse:

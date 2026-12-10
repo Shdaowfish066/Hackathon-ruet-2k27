@@ -92,5 +92,160 @@
    "freeze": true
   },
   "stop": true
+ },
+ "Hold it for the analysts as mule activity if the number of different accounts that sent transfers to this payee account in the 60 minutes before this one, not counting this transfer, is at least 4, and the payee was added as a beneficiary by this customer less than 10 minutes ago. Keep checking the rest.": {
+  "when": {
+   "all": [
+    {
+     "fact": "f.payers_60m",
+     "op": "gte",
+     "value": 4
+    },
+    {
+     "fact": "counterparty.mins_since_beneficiary_add",
+     "op": "lt",
+     "value": 10
+    }
+   ]
+  },
+  "then": {
+   "decision": "HOLD",
+   "reason": "MULE_ACTIVITY",
+   "freeze": false
+  },
+  "stop": false
+ },
+ "Decline it as a dormant reactivation when both the customer was last active more than 365 days before tonight and the amount as a percentage of the customer's average monthly outgoing is at least 300. Keep checking the rest.": {
+  "when": {
+   "all": [
+    {
+     "fact": "event.customer.last_active_days",
+     "op": "gt",
+     "value": 365
+    },
+    {
+     "fact": "txn.amount_pct_of_monthly_avg",
+     "op": "gte",
+     "value": 300
+    }
+   ]
+  },
+  "then": {
+   "decision": "DECLINE",
+   "reason": "DORMANT_REACTIVATION",
+   "freeze": false
+  },
+  "stop": false
+ },
+ "If the transfer is sent by RTGS and the customer is aged 60 or more and the memo contains any of these, ignoring case: \"lottery\", \"prize\", \"লটারি\", hold it for the analysts as a social engineering scam and keep checking the rest.": {
+  "when": {
+   "all": [
+    {
+     "fact": "event.rail",
+     "op": "eq",
+     "value": "RTGS"
+    },
+    {
+     "fact": "event.customer.age_band",
+     "op": "eq",
+     "value": "60+"
+    },
+    {
+     "fact": "event.memo",
+     "op": "contains_any",
+     "value": [
+      "lottery",
+      "prize",
+      "লটারি"
+     ]
+    }
+   ]
+  },
+  "then": {
+   "decision": "HOLD",
+   "reason": "SOCIAL_ENGINEERING_SCAM",
+   "freeze": false
+  },
+  "stop": false
+ },
+ "Approve it with no fraud reason and don't check any further rules when it is not the case that the event's place is the customer's home place.": {
+  "when": {
+   "not": {
+    "fact": "txn.geo_is_home",
+    "op": "eq",
+    "value": true
+   }
+  },
+  "then": {
+   "decision": "APPROVE",
+   "reason": "NONE",
+   "freeze": false
+  },
+  "stop": true
+ },
+ "Hold it for the analysts as mule activity when all of these are true: the merchant's category is none of these: \"GROCERY\", the entry mode is something other than \"POS\", and the method of the customer's latest password reset is missing or null. Keep checking the rest.": {
+  "when": {
+   "all": [
+    {
+     "fact": "event.merchant.category",
+     "op": "not_in",
+     "value": [
+      "GROCERY"
+     ]
+    },
+    {
+     "fact": "event.entry_mode",
+     "op": "neq",
+     "value": "POS"
+    },
+    {
+     "fact": "f.last_reset_method",
+     "op": "is_missing",
+     "value": null
+    }
+   ]
+  },
+  "then": {
+   "decision": "HOLD",
+   "reason": "MULE_ACTIVITY",
+   "freeze": false
+  },
+  "stop": false
+ },
+ "Decline it as an account takeover and freeze the account if any one of these is true: the customer changed device 30 minutes ago or less, the customer's password was reset 15 minutes ago or less by the method \"CALL_CENTER\", or the sum of the account's outgoing payments (transfers, MFS cash-outs, card payments or bill payments) in the 30 minutes before this one, counting this payment too, is more than 200000 Taka. Don't check any further rules.": {
+  "when": {
+   "any": [
+    {
+     "fact": "f.mins_since_device_change",
+     "op": "lte",
+     "value": 30
+    },
+    {
+     "all": [
+      {
+       "fact": "f.mins_since_reset",
+       "op": "lte",
+       "value": 15
+      },
+      {
+       "fact": "f.last_reset_method",
+       "op": "eq",
+       "value": "CALL_CENTER"
+      }
+     ]
+    },
+    {
+     "fact": "f.out_sum_30m_inc",
+     "op": "gt",
+     "value": 200000
+    }
+   ]
+  },
+  "then": {
+   "decision": "DECLINE",
+   "reason": "ACCOUNT_TAKEOVER",
+   "freeze": true
+  },
+  "stop": true
  }
 }

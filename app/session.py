@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 
 from .pipeline import Bank
 from .util import canonical
@@ -48,12 +49,17 @@ class Session:
         self.given_up: set[int] = set()
         self.draining = False
         self.gap_handle: asyncio.TimerHandle | None = None
+        self.last_activity = time.monotonic()
+        self.ended = False
 
     @property
     def accounts(self):
         return self.bank.accounts
 
     async def submit(self, ev: dict):
+        self.last_activity = time.monotonic()
+        if ev["type"] == "SESSION_END":
+            self.ended = True
         seq = ev["seq"]
         key = payload_key(ev)
         slot = self.slots.get(seq)
