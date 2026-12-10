@@ -106,11 +106,13 @@ def evaluate(ruleset: dict, get_fact):
 
 
 def combine(ruleset: dict, matched: list):
-    """How several matched rules become one decision. The spec is silent; kept in one place.
+    """How several matched rules become one decision (organizers' clarification).
 
-    decision: the most severe matched decision (DECLINE > HOLD > APPROVE).
-    reason_codes: reasons of matched rules in evaluation order, de-duplicated, NONE dropped
-    unless nothing else is left. No match: the ruleset default.
+    decision: the strictest matched decision (DECLINE > HOLD > APPROVE).
+    reason_codes: reasons ONLY of the matched rules whose decision is that winning decision,
+    in evaluation order, de-duplicated, NONE dropped unless nothing else is left.
+    matched_rules (returned as `matched`) still lists every matched rule.
+    No match: the ruleset default.
     """
     if not matched:
         d = ruleset["default"]
@@ -118,6 +120,8 @@ def combine(ruleset: dict, matched: list):
     decision = max((r["then"]["decision"] for r in matched), key=lambda d: SEVERITY[d])
     reasons = []
     for r in matched:
+        if r["then"]["decision"] != decision:
+            continue
         rc = r["then"]["reason"]
         if rc != "NONE" and rc not in reasons:
             reasons.append(rc)

@@ -141,3 +141,28 @@ def test_batch_one_call_then_single_retry(monkeypatch):
     single = [c for c in comp.contents if "Text 1:" not in c]
     assert len(batched) == 1 and batched[0].count("Text ") == 3          # duplicates sent once
     assert len(single) == 1 and "f.no_such_keyword" in single[0]         # only FLAKY retried
+
+
+# ---- organizers' clarification: strictest decision, reasons only from the winning decision ----
+
+def test_reasons_only_from_rules_with_winning_decision():
+    from tests.test_engine import rule
+    main.compiler = StubCompiler2()
+    amt = {"fact": "event.amount", "op": "gte", "value": 1}
+    rules = [rule("R-1", amt, "APPROVE", "NONE", priority=1),
+             rule("R-2", amt, "HOLD", "MULE_ACTIVITY", priority=2),
+             rule("R-3", amt, "DECLINE", "CARD_TESTING", priority=3),
+             rule("R-4", amt, "HOLD", "SOCIAL_ENGINEERING_SCAM", priority=4),
+             rule("R-5", amt, "DECLINE", "ACCOUNT_TAKEOVER", priority=5)]
+
+    async def go():
+        async with client() as c:
+            await post(c, start("W", rules))
+            _, b = await post(c, transfer("W", 2, "22:01:00", 100))
+            assert b["decision"] == "DECLINE"
+            assert b["reason_codes"] == ["CARD_TESTING", "ACCOUNT_TAKEOVER"]          # DECLINE rules only
+            assert b["matched_rules"] == ["R-1", "R-2", "R-3", "R-4", "R-5"]          # every match listed
+            await post(c, {**start("W2", rules[:2] + rules[3:4])})
+            _, b = await post(c, transfer("W2", 2, "22:01:00", 100))
+            assert b["decision"] == "HOLD" and b["reason_codes"] == ["MULE_ACTIVITY", "SOCIAL_ENGINEERING_SCAM"]
+    run(go())
