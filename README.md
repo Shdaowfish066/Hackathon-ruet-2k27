@@ -18,6 +18,8 @@ One HTTP service:
 | Rule compiler | `app/rules/compiler.py`, `app/rules/prompt.py` | Turns each spoken English rule into a condition tree with an LLM: Cerebras, Groq or OpenRouter `gpt-oss-120b`, DeepSeek, or Claude `claude-sonnet-5-5`, whichever keys are set, falling back from one to the next. The outcome words are parsed deterministically, and the tree is validated against the keyword table with one retry. Results are cached by text. A slow ruleset never makes later events wait more than 6 s: rules still compiling then join as soon as they finish. |
 | Evaluator | `app/rules/evaluator.py` | Strict operators: missing/null/wrong type → false (except `is_missing`), priority then id order, stop rules. |
 
+Restart safety: every processed event and its answer are appended to a journal per night (`app/journal.py`, in `state/`). After a crash or restart the nights are rebuilt from the stored answers, so balances, holds, freezes, history and duplicate answers come back exactly. On Railway, attach a Volume (e.g. at `/data`) and set `NIGHTWATCH_STATE_DIR=/data` so this also survives redeploys.
+
 Concurrency: one process, one asyncio loop. Each night is processed strictly in seq order, so balances stay exact under a rush of simultaneous requests. State is in memory, so run a single always-on instance.
 
 ## Run locally

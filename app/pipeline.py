@@ -106,6 +106,48 @@ class Bank:
         if not replied:
             slot.reply(422, {"error": "COMPILATION_FAILED"})
 
+    # ---- restart: rebuild state from a stored response (app/journal.py) -----------------
+
+    async def restore(self, ev: dict, status: int, body: dict):
+        typ, seq = ev["type"], ev["seq"]
+        if typ in ("SESSION_START", "RULES_UPDATE"):
+            raw = ev["config"]["rules"] if typ == "SESSION_START" else ev["rules"]
+            if status == 200:
+                # cached texts come back at once; anything else joins later as a late rule
+                compiled, ok = await self.compiler.compile_ruleset(raw, release=lambda: True)
+                late = compiled.pop("_late", None) or []
+                if ok:
+                    self._set_ruleset(compiled)
+                    if late:
+                        asyncio.ensure_future(self._patch_late(compiled, late))
+            elif typ == "SESSION_START":
+                self._set_ruleset({"version": raw.get("version"), "default": raw["default"], "rules": []})
+        elif typ == "ANALYST_VERDICT":
+            self._verdict(ev)
+        elif typ in MONEY_IN:
+            self.accounts[ev["account_id"]].available += ev["amount"]
+            self.money[seq] = {"event": ev, "decision": "APPROVE"}
+        elif typ in MONEY_OUT:
+            acct_id, amount = ev["account_id"], ev["amount"]
+            acct = self.accounts[acct_id]
+            decision = body.get("decision")
+            if any(a.get("type") == "FREEZE" for a in body.get("actions") or []):
+                acct.frozen = True
+            internal_to = None
+            if typ == "TRANSFER" and ev.get("rail") == "INTERNAL":
+                internal_to = get_path(ev, "counterparty.account_id")
+            if decision == "APPROVE":
+                acct.available -= amount
+                if internal_to in self.accounts:
+                    self.accounts[internal_to].available += amount
+            elif decision == "HOLD":
+                acct.available -= amount
+                self.holds[seq] = Hold(acct_id, amount, internal_to)
+                hour_key = ev["ts"][:13]
+                self.capacity[hour_key] = self.capacity.get(hour_key, 0) + 1
+            self.money[seq] = {"event": ev, "decision": decision}
+        self.history.append(HistItem(seq, ts_epoch(ev["ts"]), typ, ev))
+
     # ---- main entry ----------------------------------------------------------------------
 
     async def process(self, slot):

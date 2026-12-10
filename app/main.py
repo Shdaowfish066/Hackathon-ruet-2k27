@@ -10,6 +10,7 @@ import time
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
+from . import journal
 from .rules.compiler import Compiler
 from .session import Session
 from .validate import error_status, validate
@@ -42,6 +43,7 @@ def cleanup_sessions(now: float | None = None) -> int:
             and ((s.ended and now - s.last_activity > ENDED_TTL_S) or now - s.last_activity > IDLE_TTL_S)]
     for sid in dead:
         del sessions[sid]
+        journal.remove(sid)
     if dead:
         log.info("cleaned up %d finished sessions (%d left)", len(dead), len(sessions))
     return len(dead)
@@ -56,8 +58,23 @@ async def _janitor():
             log.exception("cleanup failed")
 
 
+async def restore_sessions() -> int:
+    """Bring back every night that was running before a restart."""
+    n = 0
+    for sid, records in journal.load_all().items():
+        try:
+            sessions[sid] = await Session.restore(sid, records, get_compiler())
+            n += 1
+        except Exception:  # noqa: BLE001
+            log.exception("could not restore session %s", sid)
+    if n:
+        log.warning("restored %d session(s) from the journal", n)
+    return n
+
+
 @app.on_event("startup")
 async def _start_janitor():
+    await restore_sessions()
     asyncio.get_running_loop().create_task(_janitor())
 
 

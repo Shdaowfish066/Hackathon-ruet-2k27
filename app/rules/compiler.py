@@ -74,7 +74,10 @@ CALL_TIMEOUT_S = float(os.environ.get("NIGHTWATCH_CALL_TIMEOUT", "9"))
 # the session has waited too long (see Bank._load_rules). Rules still compiling then are
 # patched in when they finish, so later events are never starved past the 8 s limit.
 TOTAL_CAP_S = float(os.environ.get("NIGHTWATCH_COMPILE_CAP", "25"))
-CACHE_FILE = os.environ.get("NIGHTWATCH_CACHE", os.path.join(os.path.dirname(__file__), "..", "..", "rule_cache.json"))
+BUNDLED_CACHE = os.path.join(os.path.dirname(__file__), "..", "..", "rule_cache.json")  # shipped in the repo
+CACHE_FILE = os.environ.get("NIGHTWATCH_CACHE") or os.path.join(
+    os.environ.get("NIGHTWATCH_STATE_DIR", os.path.join(os.path.dirname(__file__), "..", "..", "state")),
+    "rule_cache.json")
 
 OPS = {"eq", "neq", "gt", "gte", "lt", "lte", "in", "not_in", "contains_any", "is_missing"}
 DECISIONS = {"APPROVE", "HOLD", "DECLINE"}
@@ -256,7 +259,8 @@ def soft_check(text: str, rule: dict) -> list:
     # Every number of the text (outside quotes) must appear somewhere in the rule.
     intrinsic = " ".join(KEYWORD_NUMBERS.get(f, "") for f in facts)
     blob = json.dumps(values, ensure_ascii=False) + " " + " ".join(facts) + " " + intrinsic
-    nums_in_rule = set(re.findall(r"-?\d+", blob))
+    found = re.findall(r"-?\d+", blob)
+    nums_in_rule = set(found) | {n.lstrip("-") for n in found}   # "18-25" holds 18 and 25
     for n in NUM_RE.findall(_strip_quotes(text)):
         if n not in nums_in_rule and n.lstrip("-") not in nums_in_rule:
             errors.append(f"number {n} from the text does not appear in the rule")
@@ -293,18 +297,20 @@ class Compiler:
         return self._client
 
     def _load_cache(self):
-        try:
-            with open(CACHE_FILE, encoding="utf-8") as fh:
-                self.cache = json.load(fh)
-            log.info("loaded %d cached rules", len(self.cache))
-        except FileNotFoundError:
-            self.cache = {}
-        except Exception:
-            log.exception("could not read rule cache")
-            self.cache = {}
+        self.cache = {}
+        for path in dict.fromkeys((BUNDLED_CACHE, CACHE_FILE)):  # bundled first, live one wins
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    self.cache.update(json.load(fh))
+            except FileNotFoundError:
+                pass
+            except Exception:  # noqa: BLE001
+                log.exception("could not read rule cache %s", path)
+        log.info("loaded %d cached rules", len(self.cache))
 
     def _save_cache(self):
         try:
+            os.makedirs(os.path.dirname(os.path.abspath(CACHE_FILE)), exist_ok=True)
             tmp = CACHE_FILE + ".tmp"
             with open(tmp, "w", encoding="utf-8") as fh:
                 json.dump(self.cache, fh, ensure_ascii=False, indent=1)

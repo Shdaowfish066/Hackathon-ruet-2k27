@@ -10,6 +10,7 @@ import asyncio
 import logging
 import time
 
+from . import journal
 from .pipeline import Bank
 from .util import canonical
 
@@ -78,6 +79,27 @@ class Session:
         self._kick()
         return await asyncio.shield(slot.future)
 
+    @classmethod
+    async def restore(cls, session_id: str, records: list, compiler) -> "Session":
+        """Rebuild a night from its journal (see app/journal.py)."""
+        sess = cls(session_id, records[0]["ev"]["config"], compiler)
+        loop = asyncio.get_running_loop()
+        for rec in records:
+            if "gave_up" in rec:
+                sess.given_up.add(rec["gave_up"])
+                sess.next_seq = max(sess.next_seq, rec["gave_up"] + 1)
+                continue
+            ev, seq = rec["ev"], rec["seq"]
+            fut = loop.create_future()
+            fut.set_result((rec["status"], rec["body"]))
+            sess.slots[seq] = Slot(seq, ev, payload_key(ev), fut)
+            await sess.bank.restore(ev, rec["status"], rec["body"])
+            sess.max_seq = max(sess.max_seq, seq)
+            sess.next_seq = max(sess.next_seq, seq + 1)
+            if ev["type"] == "SESSION_END":
+                sess.ended = True
+        return sess
+
     def _oldest_waiting(self):
         """Arrival time of the oldest slot queued behind the one being processed."""
         times = [s.arrived for q, s in self.slots.items() if q > self.next_seq and not s.future.done()]
@@ -107,6 +129,8 @@ class Session:
                     log.exception("processing failed for %s seq %s", self.id, slot.seq)
                     slot.reply(200, {"decision": "ACK", "reason_codes": ["NONE"],
                                      "matched_rules": [], "actions": []})
+                status, body = slot.future.result()
+                journal.append(self.id, {"seq": slot.seq, "ev": slot.event, "status": status, "body": body})
                 self.next_seq += 1
         finally:
             self.draining = False
@@ -132,5 +156,6 @@ class Session:
             return
         log.info("session %s: giving up seq %s", self.id, seq)
         self.given_up.add(seq)
+        journal.append(self.id, {"gave_up": seq})
         self.next_seq += 1
         self._kick()
