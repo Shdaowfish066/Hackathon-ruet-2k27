@@ -25,6 +25,9 @@ MODEL = os.environ.get("NIGHTWATCH_MODEL", "claude-sonnet-5-5")
 OPENAI_COMPAT = {
     "groq": ("GROQ_API_KEY", "https://api.groq.com/openai/v1", "openai/gpt-oss-120b",
              {"reasoning_effort": os.environ.get("NIGHTWATCH_REASONING", "medium")}),
+    "openrouter": ("OPENROUTER_API_KEY", "https://openrouter.ai/api/v1", "openai/gpt-oss-120b",
+                   {"reasoning": {"effort": os.environ.get("NIGHTWATCH_REASONING", "medium")},
+                    "provider": {"require_parameters": True}}),
     "deepseek": ("DEEPSEEK_API_KEY", "https://api.deepseek.com", "deepseek-chat", {}),
 }
 
@@ -73,6 +76,12 @@ REASONS = {"ACCOUNT_TAKEOVER", "MULE_ACTIVITY", "SOCIAL_ENGINEERING_SCAM", "CARD
 # Numbers that are part of a keyword's own definition (so the text may say them).
 KEYWORD_NUMBERS = {"f.small_card_10m": "100", "f.dev_big_60m": "10000",
                    "txn.amount_pct_of_monthly_avg": "100 1", "txn.hour": "0 23"}
+
+# Event fields of non-money-out types: a rule reading one is almost always a mistranslation
+# of a feature about an earlier event (rules only run on money-out events).
+NOT_ON_MONEY_OUT = {"event.success", "event.old_device_id", "event.new_device_id", "event.method",
+                    "event.beneficiary.account_id", "event.beneficiary.bank", "event.beneficiary.name",
+                    "event.ref_seq", "event.verdict", "event.source", "event.source_country"}
 
 QUOTE_RE = re.compile(r'"([^"]*)"|“([^”]*)”')
 NUM_RE = re.compile(r"(?<![\w.])-?\d+(?![\w.]*\d)")
@@ -158,7 +167,13 @@ def _validate_cond(c, depth: int, errors: list, facts: list, values: list, soft=
     elif f.startswith("event."):
         # Any dotted path of the event is legal (Rule Language §2.1); an unlisted one is
         # only suspicious, so it is a soft doubt, never a reason to drop the rule.
-        if f not in EVENT_FIELDS and soft is not None:
+        if f in NOT_ON_MONEY_OUT and soft is not None:
+            soft.append(f"{f!r} never exists on the events rules run on (TRANSFER, MFS_CASHOUT, CARD_TXN, "
+                        f"BILL_PAY), so it is always missing. If the text means an earlier event of another "
+                        f"type, use the feature keyword for it (for example f.last_reset_method, "
+                        f"f.mins_since_reset, f.mins_since_device_change); keep {f!r} only if the text "
+                        f"really means a field of this event.")
+        elif f not in EVENT_FIELDS and soft is not None:
             soft.append(f"unknown event field {f!r} (use UNDEFINED.<name> if the table has no such field)")
     elif not is_defined(f):
         errors.append(f"unknown keyword {f!r}; use an exact keyword from the table, or UNDEFINED.<name> if the table does not define it")
